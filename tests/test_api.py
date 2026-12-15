@@ -1,6 +1,11 @@
 import asyncio
 import datetime
+import logging
 
+from httpx import ASGITransport, AsyncClient
+
+from src.main import app
+from src.middleware import rate_limiter
 from src.notifications.tasks import create_transfer_notifications
 
 USER = {
@@ -203,3 +208,47 @@ async def test_task_creates_notifications(client, two_users, sync_session, task_
     assert len(sender) == 1 and len(receiver) == 1
     assert sender[0]["message"].startswith("Вы перевели 70.00 ₽")
     assert receiver[0]["message"].startswith("Вам поступил перевод 70.00 ₽")
+
+
+async def test_timing_header_and_access_log(client, caplog):
+    with caplog.at_level(logging.INFO, logger="novabank.access"):
+        r = await client.get("/echo")
+    assert float(r.headers["x-process-time-ms"]) >= 0
+    assert any("GET /echo" in m and "200" in m for m in caplog.messages)
+
+
+async def test_maintenance_mode(client, fake_redis):
+    fake_redis.data["maintenance"] = "1"
+    assert (await client.get("/users/me")).status_code == 503
+    assert (await client.get("/echo")).status_code == 200
+    del fake_redis.data["maintenance"]
+    assert (await client.get("/users/me")).status_code in (401, 403)
+
+
+async def test_blocked_ip(client, fake_redis):
+    fake_redis.sets["blocked_ips"] = {"1.2.3.4"}
+    transport = ASGITransport(app=app, client=("1.2.3.4", 12345))
+    async with AsyncClient(transport=transport, base_url="http://test") as blocked:
+        assert (await blocked.get("/echo")).status_code == 403
+    assert (await client.get("/echo")).status_code == 200
+
+
+async def test_rate_limit(client, monkeypatch):
+    monkeypatch.setattr(rate_limiter, "limit", 2)
+    codes = [(await client.get("/echo")).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+    await asyncio.sleep(1.1)
+    assert (await client.get("/echo")).status_code == 200
+
+
+async def test_request_statistics(client, make_user):
+    headers = await make_user()
+    await client.get("/accounts/9999", headers=headers)
+
+    r = await client.get("/stats", headers=headers)
+    assert r.status_code == 200
+    stats = r.json()
+    assert stats["total_requests"] == 3
+    assert stats["by_status"]["404"] == 1
+    assert stats["by_endpoint"]["GET /accounts/{account_id}"] == 1
+    assert stats["average_time_ms"] > 0

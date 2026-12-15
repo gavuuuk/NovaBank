@@ -4,7 +4,7 @@
 
 ## Технологии
 
-Python 3.13, FastAPI, PostgreSQL, SQLAlchemy (async), Alembic, Redis, Celery, Docker Compose, JWT.
+Python 3.13, FastAPI, PostgreSQL, SQLAlchemy (async), Alembic, Redis, Celery, Docker Compose, JWT, pytest, ruff.
 
 ## Запуск
 
@@ -43,6 +43,7 @@ Python 3.13, FastAPI, PostgreSQL, SQLAlchemy (async), Alembic, Redis, Celery, Do
 | История | `GET /transactions` (фильтры `type`, `date_from`, `date_to`, постраничный вывод `limit` и `offset`) |
 | Поиск | `GET /transactions/search?q=` (по описанию операций), `GET /users/search?q=` (по имени, фамилии, логину) |
 | Уведомления | `GET /notifications` |
+| Статистика | `GET /stats` (требует авторизации): число запросов, среднее время, разбивка по кодам ответов и эндпоинтам |
 
 ## Как устроено
 
@@ -53,6 +54,34 @@ Python 3.13, FastAPI, PostgreSQL, SQLAlchemy (async), Alembic, Redis, Celery, Do
 - **Celery:** после успешного перевода в очередь отправляется задача, которая создаёт уведомления отправителю и получателю. Задача безопасна при повторном запуске.
 - **Поиск** использует `ILIKE` (без учёта регистра), служебные символы `%` и `_` в запросе экранируются.
 - **Миграции:** Alembic, схема создаётся командой `alembic upgrade head`.
+## Middleware
+
+Все слои подключены в `src/middleware.py`. Порядок обработки запроса: время, логирование, статистика, блокировка IP, технические работы, лимит запросов.
+
+| Что делает | Как работает |
+|---|---|
+| Время запроса | Заголовок ответа `X-Process-Time-Ms` |
+| Логирование | Каждый запрос пишется в лог: метод, путь, статус, время, IP |
+| Статистика | Счётчики в Redis (ключ `stats:requests`), результат в `GET /stats` |
+| Блокировка IP | Адреса из множества Redis `blocked_ips` получают 403 |
+| Технические работы | Пока в Redis есть ключ `maintenance`, все ручки отвечают 503. Исключения: `/docs`, `/redoc`, `/openapi.json`, `/echo` |
+| Лимит запросов | Не более 2 запросов в секунду с одного IP, дальше 429 |
+
+Если Redis недоступен, блокировка IP и техработы отключаются, а приложение продолжает работать.
+
+### Управление
+
+```bash
+# включить / выключить технические работы
+docker compose exec redis redis-cli set maintenance 1
+docker compose exec redis redis-cli del maintenance
+
+# заблокировать / разблокировать IP
+docker compose exec redis redis-cli sadd blocked_ips 1.2.3.4
+docker compose exec redis redis-cli srem blocked_ips 1.2.3.4
+```
+
+Свой IP смотри в логах (`docker compose logs backend`, поле `ip=`). Docker Desktop показывает адрес шлюза, а не адрес компьютера, поэтому блокировка этого адреса закроет доступ всем, включая тебя.
 
 ## Структура проекта
 
@@ -69,6 +98,8 @@ src/
   accounts/          счета, пополнение, кеш
   transactions/      переводы, история, поиск операций
   notifications/     задача Celery и список уведомлений
+  middleware.py      слои: время, логи, статистика, блокировка IP, техработы, лимит
+  stats/             сбор статистики запросов и ручка GET /stats
 alembic/             миграции
 tests/               тесты
 ```
